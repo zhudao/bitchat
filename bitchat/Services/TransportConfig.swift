@@ -155,7 +155,7 @@ enum TransportConfig {
     static let uiReadReceiptRetryShortSeconds: TimeInterval = 0.1
     static let uiReadReceiptRetryLongSeconds: TimeInterval = 0.5
     static let uiBatchDispatchStaggerSeconds: TimeInterval = 0.15
-    static let uiScrollThrottleSeconds: TimeInterval = 0.5
+    static let uiScrollThrottleSeconds: TimeInterval = 0.15
     static let uiAnimationMediumSeconds: TimeInterval = 0.2
     static let uiRecentCutoffFiveMinutesSeconds: TimeInterval = 5 * 60
     static let uiMeshEmptyConfirmationSeconds: TimeInterval = 30.0
@@ -248,6 +248,9 @@ enum TransportConfig {
     static let nostrRelayInitialBackoffSeconds: TimeInterval = 1.0
     static let nostrRelayMaxBackoffSeconds: TimeInterval = 300.0
     static let nostrRelayBackoffMultiplier: Double = 2.0
+    // Grace period before closing a non-default (geohash/notes) relay socket
+    // with zero active/pending subscriptions or outbound work.
+    static let nostrIdleRelayTeardownSeconds: TimeInterval = 30.0
     static let nostrRelayMaxReconnectAttempts: Int = 10
     // Reconnect delays get ±20% random jitter so relays that dropped together
     // (e.g. a network blip) don't thundering-herd the same reconnect instant.
@@ -369,9 +372,13 @@ enum TransportConfig {
     static let uiPeerPaletteRingBrightnessDeltaDark: Double = -0.07
 
     // UI windowing (infinite scroll)
-    static let uiWindowInitialCountPublic: Int = 300
-    static let uiWindowInitialCountPrivate: Int = 300
-    static let uiWindowStepCount: Int = 200
+    static let uiWindowInitialCountPublic: Int = 150
+    static let uiWindowInitialCountPrivate: Int = 150
+    static let uiWindowStepCount: Int = 150
+    /// Maximum tail messages synchronously prewarmed per public pipeline flush;
+    /// caps main-actor work during crowded-room history bursts to the rows near
+    /// the bottom viewport.
+    static let uiBatchPrewarmLimit: Int = 30
 
     // Share extension
     static let uiShareExtensionDismissDelaySeconds: TimeInterval = 2.0

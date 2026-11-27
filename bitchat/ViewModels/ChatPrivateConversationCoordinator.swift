@@ -155,7 +155,12 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {
-        try idBridge.deriveIdentity(forGeohash: geohash)
+        if let cached = cachedGeohashIdentity, cached.geohash == geohash {
+            return cached.identity
+        }
+        let identity = try idBridge.deriveIdentity(forGeohash: geohash)
+        cachedGeohashIdentity = (geohash, identity)
+        return identity
     }
 
     func currentNostrIdentity() -> NostrIdentity? {
@@ -230,7 +235,12 @@ extension ChatViewModel: ChatPrivateConversationContext {
     /// inbound account DMs sent through here) must never carry the mesh
     /// peer ID. The recipient-less encoders fill that field with random bytes.
     private func makeGeohashNostrTransport() -> NostrTransport {
-        NostrTransport(keychain: keychain, idBridge: idBridge)
+        if let existing = geohashNostrTransportStorage {
+            return existing
+        }
+        let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        geohashNostrTransportStorage = transport
+        return transport
     }
 }
 

@@ -69,7 +69,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     // BLE short peer ID embedded in favorites (recipient-addressed) envelopes.
     // Geohash envelopes never carry it (see NostrEmbeddedBitChat).
-    var senderPeerID = PeerID(str: "")
+    // When `senderPeerIDProvider` is wired (production bootstrap), this reads
+    // the live mesh peer ID at send time so a panic-wipe identity rotation
+    // never embeds the pre-wipe peer ID in subsequent Nostr envelopes.
+    private var storedSenderPeerID = PeerID(str: "")
+    var senderPeerIDProvider: (() -> PeerID)?
+    var senderPeerID: PeerID {
+        get { senderPeerIDProvider?() ?? storedSenderPeerID }
+        set {
+            senderPeerIDProvider = nil
+            storedSenderPeerID = newValue
+        }
+    }
 
     // Throttle outbound acks — READ receipts and DELIVERED acks, direct and
     // geohash — to avoid relay rate limits. Reconnect redelivery produces a
@@ -97,6 +108,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var pending: [() -> Void] = []
         private var isSending = false
+        private var generation: UInt64 = 0
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
 
@@ -113,15 +125,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
         }
 
+        /// Returns the current panic-wipe generation so in-flight `@MainActor`
+        /// ACK tasks can reject stale pre-panic work before signing/publishing.
+        func currentGeneration() -> UInt64 {
+            queue.sync { generation }
+        }
+
+        /// Synchronously drops all queued ACK closures (which may capture
+        /// pre-panic Nostr identities and peer IDs) and fences any in-flight
+        /// pacing timer callback.
+        func resetForPanic() {
+            queue.sync {
+                self.generation &+= 1
+                self.pending.removeAll(keepingCapacity: false)
+                self.isSending = false
+            }
+        }
+
         /// Must be called on `queue`.
         private func processNext() {
             guard !isSending, !pending.isEmpty else { return }
             isSending = true
+            let currentGeneration = generation
             let send = pending.removeFirst()
             send()
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
+                    guard self.generation == currentGeneration else { return }
                     self.isSending = false
                     self.processNext()
                 }
@@ -134,6 +165,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     // Reachability Cache (thread-safe)
     private var reachablePeers: Set<PeerID> = []
+    private var reachableShortPeers: Set<PeerID> = []
     // Mirror of the relay manager's connection state, cached here because
     // canDeliverPromptly is called synchronously off the main actor.
     private var relaysConnected = false
@@ -155,9 +187,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let reachable = favorites.values
             .filter { $0.peerNostrPublicKey != nil }
             .map { PeerID(publicKey: $0.peerNoisePublicKey) }
+        let reachableSet = Set(reachable)
+        let reachableShortSet = Set(reachable.map { $0.toShort() })
             
         queue.sync(flags: .barrier) {
-            self.reachablePeers = Set(reachable)
+            self.reachablePeers = reachableSet
+            self.reachableShortPeers = reachableShortSet
         }
 
         relayConnectivityCancellable = self.dependencies.relayConnectivity()
@@ -184,14 +219,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
     }
 
     private func refreshReachablePeers() {
-        Task { @MainActor [self] in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             let favorites = dependencies.loadFavorites()
             let reachable = favorites.values
                 .filter { $0.peerNostrPublicKey != nil }
                 .map { PeerID(publicKey: $0.peerNoisePublicKey) }
+            let reachableSet = Set(reachable)
+            let reachableShortSet = Set(reachable.map { $0.toShort() })
             
             self.queue.async(flags: .barrier) { [weak self] in
-                self?.reachablePeers = Set(reachable)
+                self?.reachablePeers = reachableSet
+                self?.reachableShortPeers = reachableShortSet
             }
         }
     }
@@ -219,8 +258,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         // 64-hex noise key (offline favorites), so compare in short form.
         let short = peerID.toShort()
         return queue.sync {
-            if reachablePeers.contains(peerID) { return true }
-            return reachablePeers.contains(where: { $0.toShort() == short })
+            reachablePeers.contains(peerID) || reachableShortPeers.contains(short)
         }
     }
 
@@ -253,7 +291,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
     func sendMessage(_ content: String, mentions: [String]) { /* no-op */ }
 
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
+        let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor in
+            guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
@@ -262,7 +302,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 SecureLogger.error("NostrTransport: failed to embed PM packet", category: .session)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity)
+            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
         }
     }
 
@@ -274,11 +314,14 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// geohash acks ride throwaway transport instances that must stay alive
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
-        dependencies.ackPacer.enqueue { self.sendAckItem(ack) }
+        let generation = dependencies.ackPacer.currentGeneration()
+        dependencies.ackPacer.enqueue { self.sendAckItem(ack, generation: generation) }
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor in
+            guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
@@ -288,7 +331,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .session)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity)
+            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
         }
     }
 
@@ -313,14 +356,16 @@ extension NostrTransport {
 
     // MARK: Geohash DMs (per-geohash identity)
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
+        let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor in
+            guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard !recipientHex.isEmpty else { return }
             SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .session)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: content, messageID: messageID) else {
                 SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .session)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true)
+            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
         }
     }
 }
@@ -341,23 +386,45 @@ extension NostrTransport {
         }
     }
 
-    /// Creates and sends a gift-wrapped private message event
+    /// Creates and sends a gift-wrapped private message event.
+    /// The NIP-17 wrap (2× ECDH + ChaCha20 + 2× Schnorr) runs off the main actor
+    /// while fencing delivery against panic-wipe generation bumps.
     @MainActor
-    private func sendWrappedMessage(content: String, recipientHex: String, senderIdentity: NostrIdentity, registerPending: Bool = false) {
-        guard let event = try? NostrProtocol.createPrivateMessage(content: content, recipientPubkey: recipientHex, senderIdentity: senderIdentity) else {
-            SecureLogger.error("NostrTransport: failed to build Nostr event", category: .session)
-            return
+    private func sendWrappedMessage(
+        content: String,
+        recipientHex: String,
+        senderIdentity: NostrIdentity,
+        registerPending: Bool = false,
+        expectedGeneration: UInt64? = nil
+    ) {
+        let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
+        let dependencies = self.dependencies
+        Task.detached(priority: .userInitiated) {
+            guard let event = try? NostrProtocol.createPrivateMessage(
+                content: content,
+                recipientPubkey: recipientHex,
+                senderIdentity: senderIdentity
+            ) else {
+                SecureLogger.error("NostrTransport: failed to build Nostr event", category: .session)
+                return
+            }
+            await MainActor.run {
+                guard dependencies.ackPacer.currentGeneration() == generation else { return }
+                if registerPending {
+                    dependencies.registerPendingGiftWrap(event.id)
+                }
+                dependencies.sendEvent(event)
+            }
         }
-        if registerPending {
-            dependencies.registerPendingGiftWrap(event.id)
-        }
-        dependencies.sendEvent(event)
     }
 
 
     /// Sends a single ack item (invoked by the pacer, one per interval)
-    private func sendAckItem(_ item: QueuedAck) {
+    private func sendAckItem(_ item: QueuedAck, generation: UInt64) {
         Task { @MainActor in
+            // Reject ACKs that were already handed off to MainActor before a
+            // panic wipe so they cannot sign or publish with pre-panic keys.
+            guard dependencies.ackPacer.currentGeneration() == generation else { return }
             switch item {
             case .readDirect(let receipt, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
@@ -368,7 +435,7 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed READ ack", category: .session)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
 
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
@@ -379,17 +446,17 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed DELIVERED ack", category: .session)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .session)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: messageID) else { return }
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true)
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
 
             case .readGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .session)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true)
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
             }
         }
     }
