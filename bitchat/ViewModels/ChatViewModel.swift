@@ -123,7 +123,7 @@ private struct PendingPrivateChatClear {
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing the BitchatDelegate protocol to handle network events.
-final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, MessageFormattingContext {
+final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
     typealias Patterns = MessageFormattingEngine.Patterns
 
@@ -170,17 +170,20 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         return current
     }
     private var visibleMessagesCache: [BitchatMessage]?
-    @Published var currentColorScheme: ColorScheme = .light
-    @Published var currentTheme: AppTheme = .matrix
-    @Published var isConnected = false
+    var currentColorScheme: ColorScheme = .light
+    var currentTheme: AppTheme = .matrix
     @Published private(set) var panicRecoveryBlocked = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
     @Published var nickname: String = "" {
         didSet {
             // Canonicalize whenever nickname is set: trim whitespace
-            // (whitespace-only becomes "") and apply Unicode NFC so accented
-            // names match regardless of how they were typed.
-            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "").normalizedNickname
+            // (whitespace-only becomes ""), apply Unicode NFC so accented
+            // names match regardless of how they were typed, and cap to
+            // AnnouncementPacket's 255-byte UTF-8 TLV limit.
+            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "")
+                .normalizedNickname
+                .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
+                .trimmedOrNilIfEmpty ?? ""
             if cleaned != nickname {
                 nickname = cleaned
                 return
@@ -325,7 +328,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     @Published var autocompleteSuggestions: [String] = []
     @Published var showAutocomplete: Bool = false
-    @Published var autocompleteRange: NSRange? = nil
+    var autocompleteRange: NSRange? = nil
     @Published var selectedAutocompleteIndex: Int = 0
 
     // MARK: - Services and Storage
@@ -356,12 +359,8 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         get { conversations.activeChannel }
         set {
             guard conversations.activeChannel != newValue else { return }
-            // Leaving a channel expedites any in-flight NIP-13 mining: the
-            // pending message still sends, at the difficulty already reached.
-            outgoingCoordinator.expeditePendingGeohashMining()
             conversations.setActiveChannel(newValue)
             visibleMessagesCache = nil
-            objectWillChange.send()
         }
     }
     // Single-writer: mutate only via `setGeoChatSubscriptionID(_:)` / `setGeoDmSubscriptionID(_:)` below.
@@ -430,8 +429,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             update(self.deliveryCoordinator)
         }
     }
-    // Channel activity tracking for background nudges
-    var lastPublicActivityAt: [String: Date] = [:]   // channelKey -> last activity time
     // Geohash participant tracker
     let participantTracker = GeohashParticipantTracker(activityCutoff: -TransportConfig.uiRecentCutoffFiveMinutesSeconds)
     // Participants who indicated they teleported (by tag in their events)
@@ -1214,7 +1211,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             identityManager: identityManager,
             startSuspendedForPanicRecovery: startSuspendedForRecovery
         )
-        meshService.sfMetrics = .shared
         self.init(
             keychain: keychain,
             idBridge: idBridge,
@@ -1225,7 +1221,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
             outboxStore: MessageOutboxStore(keychain: keychain),
-            sfMetrics: .shared,
             panicRecoveryOperations: panicRecoveryOperations,
             panicNetworkLifecycle: .live
         )
@@ -1245,7 +1240,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         locationManager: LocationChannelManager = .shared,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
-        sfMetrics: StoreAndForwardMetrics? = nil,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -1258,8 +1252,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
-            outboxStore: outboxStore,
-            sfMetrics: sfMetrics
+            outboxStore: outboxStore
         )
 
         self.keychain = keychain
@@ -1297,7 +1290,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
-                self.objectWillChange.send()
             }
             .store(in: &cancellables)
 
@@ -1323,15 +1315,15 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             _ = panicClearAllData(restartServices: false)
         }
 
+        // Eagerly initialize coordinators before transports attach so non-main
+        // BitchatDelegate callers (e.g. test transports like MockTransport or
+        // any future off-main delegate delivery) cannot race Swift lazy var init.
+        _ = transportEventCoordinator
+        _ = peerListCoordinator
+
         if networkActivationAllowed {
             ChatViewModelBootstrapper(viewModel: self).configure()
         }
-    }
-
-    // MARK: - Deinitialization
-
-    deinit {
-        // No need to force UserDefaults synchronization
     }
 
     // MARK: - Nickname Management
@@ -1566,7 +1558,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             senderPeerID: meshService.myPeerID
         )
         appendPrivateMessage(systemMessage, to: peerID)
-        objectWillChange.send()
     }
 
     // MARK: - Bluetooth State Management
@@ -1609,8 +1600,19 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     // MARK: - App Lifecycle
 
+    /// Tracks whether the app is currently active in the foreground so an open
+    /// DM does not emit read receipts or suppress alerts while backgrounded or
+    /// locked. Defaults to `true` for headless tests and foreground launch.
+    private(set) var isAppActive: Bool = true
+
+    @MainActor
+    func setAppActive(_ active: Bool) {
+        isAppActive = active
+    }
+
     @MainActor
     func handleDidBecomeActive() {
+        isAppActive = true
         lifecycleCoordinator.handleDidBecomeActive()
     }
 
@@ -1720,8 +1722,18 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         // Clear through SecureIdentityStateManager instead of directly
         identityManager.clearAllIdentityData()
         peerIdentityStore.clearAll()
+        unifiedPeerService.resetForPanic()
+        allPeers = []
+        peerIndex.removeAll(keepingCapacity: false)
         locationPresenceStore.reset()
         publicRateLimiter.reset()
+        TransferProgressManager.shared.resetForPanic()
+        messageFormatter.resetForPanic()
+        lastGeoNotificationAt.removeAll(keepingCapacity: false)
+        sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
+        if !TestEnvironment.isRunningTests {
+            ClipboardHelper.clearForPanic()
+        }
 
         // Clear persistent favorites from keychain
         FavoritesPersistenceService.shared.clearAllFavorites()
@@ -1735,12 +1747,12 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         GatewayService.shared.resetForPanic()
         messageRouter.wipeOutbox()
         GossipMessageArchive.wipeDefault()
-        StoreAndForwardMetrics.shared.reset()
 
         // Ambient-liveliness bookkeeping: sampled nearby-chat previews, the
-        // daily sightings tally, and the echoes-dismissed watermark
+        // daily sightings tally, and legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
         MeshSightingsTracker.shared.clear()
+        UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         ComposerDraftStore.reset()
@@ -1773,7 +1785,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         // crash-recovery replay calls this method directly and would otherwise
         // let a staged envelope survive the wipe. Clearing here is idempotent
         // (it only removes the app-group key), so the double-clear is harmless.
-        if let sharedDefaults = UserDefaults(suiteName: BitchatApp.groupID) {
+        if let sharedDefaults = BitchatApp.sharedUserDefaults() {
             SharedContentStore(defaults: sharedDefaults).discardAll()
         }
 
@@ -1991,7 +2003,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     @MainActor
     func refreshVisibleMessages(from channel: ChannelID? = nil) {
         visibleMessagesCache = nil
-        objectWillChange.send()
     }
 
     /// `true` when a store change touches the active public conversation
@@ -2011,28 +2022,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         case .migrated(let source, let destination):
             return source == activeID || destination == activeID
         }
-    }
-
-    @MainActor
-    private func peerColor(for message: BitchatMessage, isDark: Bool) -> Color {
-        messageFormatter.senderColor(for: message, isDark: isDark)
-    }
-
-    // MARK: - MessageFormattingContext Protocol
-
-    @MainActor
-    func isSelfMessage(_ message: BitchatMessage) -> Bool {
-        messageFormatter.isSelfMessage(message)
-    }
-
-    @MainActor
-    func senderColor(for message: BitchatMessage, isDark: Bool) -> Color {
-        peerColor(for: message, isDark: isDark)
-    }
-
-    @MainActor
-    func peerURL(for peerID: PeerID) -> URL? {
-        messageFormatter.peerURL(for: peerID)
     }
 
     // Public helpers for views to color peers consistently in lists
@@ -2229,9 +2218,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)
 
-        case .peerSnapshotsUpdated:
-            break
-
         case let .messageDeliveryStatusUpdated(messageID, status):
             deliveryCoordinator.didUpdateMessageDeliveryStatus(
                 messageID,
@@ -2248,86 +2234,10 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         transportEventCoordinator.didReceiveMessageSynchronously(message)
     }
 
-    func didReceiveMessage(_ message: BitchatMessage) {
-        transportEventCoordinator.didReceiveMessage(message)
-    }
-
-    // Low-level BLE events
-    func didReceiveNoisePayload(from peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date) {
-        transportEventCoordinator.didReceiveNoisePayload(
-            from: peerID,
-            type: type,
-            payload: payload,
-            timestamp: timestamp
-        )
-    }
-
-    func didReceivePublicMessage(from peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?) {
-        transportEventCoordinator.didReceivePublicMessage(
-            from: peerID,
-            nickname: nickname,
-            content: content,
-            timestamp: timestamp,
-            messageID: messageID
-        )
-    }
-
-    func didReceiveGroupMessage(payload: Data, timestamp: Date) {
-        Task { @MainActor [weak self] in
-            self?.groupCoordinator.handleGroupMessagePayload(payload, timestamp: timestamp)
-        }
-    }
-
-    func didReceivePublicVoiceFrame(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        Task { @MainActor [weak self] in
-            self?.liveVoiceCoordinator.handlePublicVoiceFramePayload(
-                from: peerID,
-                nickname: nickname,
-                payload: payload,
-                timestamp: timestamp
-            )
-        }
-    }
-
     // MARK: - QR Verification API
     @MainActor
     func beginQRVerification(with qr: VerificationService.VerificationQR) -> Bool {
         verificationCoordinator.beginQRVerification(with: qr)
-    }
-
-    // Mention parsing moved from BLE – use the existing non-optional helper below
-    // MARK: - Bluetooth State Monitoring
-
-    func didUpdateBluetoothState(_ state: CBManagerState) {
-        Task { @MainActor in
-            updateBluetoothState(state)
-        }
-    }
-
-    // MARK: - Peer Connection Events
-
-    func didConnectToPeer(_ peerID: PeerID) {
-        transportEventCoordinator.didConnectToPeer(peerID)
-        Task { @MainActor [weak self] in
-            self?.mediaTransferCoordinator.peerDidReconnect(peerID)
-        }
-    }
-
-    func didDisconnectFromPeer(_ peerID: PeerID) {
-        transportEventCoordinator.didDisconnectFromPeer(peerID)
-        Task { @MainActor [weak self] in
-            self?.mediaTransferCoordinator.peerDidDisconnect(peerID)
-        }
-    }
-
-    func didUpdatePeerList(_ peers: [PeerID]) {
-        peerListCoordinator.didUpdatePeerList(peers)
-        // A peer-list update follows every verified announce, which is where a
-        // peer's `.vouch` capability actually arrives — retry vouching now that
-        // capabilities may finally be known (closes the auth-time capability race).
-        Task { @MainActor [weak self] in
-            self?.vouchCoordinator.peersUpdated(peers)
-        }
     }
 
     @MainActor
@@ -2368,17 +2278,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         composerCoordinator.parseMentions(from: content)
     }
 
-    func isFavorite(fingerprint: String) -> Bool {
-        return identityManager.isFavorite(fingerprint: fingerprint)
-    }
-
     // MARK: - Delivery Tracking
-
-    func didReceiveReadReceipt(_ receipt: ReadReceipt) {
-        performDeliveryUpdate { coordinator in
-            coordinator.didReceiveReadReceipt(receipt)
-        }
-    }
 
     func didUpdateMessageDeliveryStatus(_ messageID: String, status: DeliveryStatus) {
         performDeliveryUpdate { coordinator in
@@ -2459,13 +2359,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         // into the existing bubble instead of appearing twice.
         if liveVoiceCoordinator.absorbFinalizedVoiceNote(message) { return }
         publicConversationCoordinator.handlePublicMessage(message)
-    }
-
-    /// Handle an incoming public Nostr message with its validated NIP-13
-    /// difficulty; sufficient PoW relaxes the per-sender rate limit.
-    @MainActor
-    func handlePublicMessage(_ message: BitchatMessage, powBits: Int) {
-        publicConversationCoordinator.handlePublicMessage(message, powBits: powBits)
     }
 
     /// Check for mentions and send notifications

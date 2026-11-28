@@ -12,25 +12,18 @@ import Foundation
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
-protocol ChatPrivateConversationContext: AnyObject {
+protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
-    /// A single private chat's timeline. Witnessed by the store-direct
-    /// lookup on `ChatViewModel` (no `privateChats` dictionary build).
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     var sentReadReceipts: Set<String> { get }
     var selectedPrivateChatPeer: PeerID? { get }
-    var nickname: String { get }
-    var activeChannel: ChannelID { get }
+    /// Whether the app is currently active in the foreground. A DM left open
+    /// while the app is backgrounded or the phone is locked must not emit
+    /// instant read receipts or suppress notifications.
+    var isAppActive: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
 
     // MARK: Conversation store intents
-    // The sole mutation paths for private message state (single-writer
-    // `ConversationStore` ops; see docs/CONVERSATION-STORE-DESIGN.md).
-    /// Appends a private message in timestamp order; returns `false` on
-    /// duplicate message ID.
-    @discardableResult
-    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     /// Replace-or-append a private message by ID, keeping its position.
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
     /// Applies a delivery status by message ID; returns `false` when the
@@ -38,7 +31,6 @@ protocol ChatPrivateConversationContext: AnyObject {
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
     func markPrivateChatUnread(_ peerID: PeerID)
-    func markPrivateChatRead(_ peerID: PeerID)
     /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
     /// (dedup by ID, order preserved, unread carried, old chat removed).
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
@@ -58,11 +50,8 @@ protocol ChatPrivateConversationContext: AnyObject {
     /// Moves the open private chat to `newPeerID` when the current selection is
     /// one of the peer IDs being migrated away.
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
-    /// Signals that message state changed so observers refresh (e.g. `objectWillChange.send()`).
-    func notifyUIChanged()
 
     // MARK: Peers & identity
-    var myPeerID: PeerID { get }
     func peerNickname(for peerID: PeerID) -> String?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
@@ -79,12 +68,9 @@ protocol ChatPrivateConversationContext: AnyObject {
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
-    func currentNostrIdentity() -> NostrIdentity?
 
     // MARK: Routing & acknowledgements
     func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String)
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     /// Confirms an authenticated delivery/read acknowledgement so the router
     /// stops retaining the original private message for resend. The peer
     /// aliases scope the removal to the authenticated sender.
@@ -371,6 +357,7 @@ final class ChatPrivateConversationCoordinator {
             ?? "anon"
 
         let messageID = UUID().uuidString
+        let status = initialDeliveryStatus(for: content)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -382,11 +369,11 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             senderPeerID: context.myPeerID,
             mentions: nil,
-            deliveryStatus: .sending
+            deliveryStatus: status
         )
 
         context.appendPrivateMessage(message, to: peerID)
-        context.notifyUIChanged()
+        guard status == .sending else { return }
 
         // Always hand the message to the router — it owns delivery. A live
         // link sends now; an unreachable peer gets the retained-outbox path
@@ -409,6 +396,19 @@ final class ChatPrivateConversationCoordinator {
         // acks, or failed when the outbox TTL expires.
     }
 
+    private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
+        guard PrivateMessagePacket.contentFitsOnWire(content) else {
+            return .failed(
+                reason: String(
+                    localized: "content.delivery.reason.too_long",
+                    defaultValue: "message too long",
+                    comment: "Failure reason when a private message exceeds the wire size limit"
+                )
+            )
+        }
+        return .sending
+    }
+
     func sendGeohashDM(_ content: String, to peerID: PeerID) {
         guard case .location(let channel) = context.activeChannel else {
             // The failure happened inside a geoDM thread — surface it there,
@@ -422,6 +422,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let messageID = UUID().uuidString
+        let status = initialDeliveryStatus(for: content)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -431,11 +432,11 @@ final class ChatPrivateConversationCoordinator {
             isPrivate: true,
             recipientNickname: context.nickname,
             senderPeerID: context.myPeerID,
-            deliveryStatus: .sending
+            deliveryStatus: status
         )
 
         context.appendPrivateMessage(message, to: peerID)
-        context.notifyUIChanged()
+        guard status == .sending else { return }
 
         guard let recipientHex = context.nostrKeyMapping[peerID] else {
             context.setPrivateDeliveryStatus(
@@ -566,10 +567,9 @@ final class ChatPrivateConversationCoordinator {
 
         context.appendPrivateMessage(message, to: conversationPeerID)
 
-        let isViewing = context.selectedPrivateChatPeer == conversationPeerID
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageId)
-        let isRecentMessage = Date().timeIntervalSince(messageTimestamp) < 30
-        let shouldMarkUnread = !wasReadBefore && !isViewing && isRecentMessage
+        let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID)
         }
@@ -582,7 +582,6 @@ final class ChatPrivateConversationCoordinator {
             context.notifyPrivateMessage(from: senderName, message: pm.content, peerID: conversationPeerID)
         }
 
-        context.notifyUIChanged()
     }
 
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
@@ -603,7 +602,6 @@ final class ChatPrivateConversationCoordinator {
                 peerID: conversationPeerID
             )
             if didChange {
-                context.notifyUIChanged()
             }
             SecureLogger.info(
                 "GeoDM: recv DELIVERED for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
@@ -640,7 +638,6 @@ final class ChatPrivateConversationCoordinator {
                 peerID: conversationPeerID
             )
             if didChange {
-                context.notifyUIChanged()
             }
             SecureLogger.info("GeoDM: recv READ for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…", category: .session)
         } else if clearedRetainedMessage {
@@ -707,7 +704,7 @@ final class ChatPrivateConversationCoordinator {
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         mirrorToEphemeralIfNeeded(message, targetPeerID: peerID, key: noiseKey)
 
-        let isViewing = context.selectedPrivateChatPeer == peerID
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
         if isViewing {
             let receipt = ReadReceipt(
                 originalMessageID: message.id,
@@ -721,7 +718,6 @@ final class ChatPrivateConversationCoordinator {
             context.notifyPrivateMessage(from: message.sender, message: message.content, peerID: peerID)
         }
 
-        context.notifyUIChanged()
     }
 
     /// O(1)-per-conversation dedup via the store's message-ID indexes
@@ -745,59 +741,6 @@ final class ChatPrivateConversationCoordinator {
         }
 
         context.upsertPrivateMessage(message, in: ephemeralPeerID)
-    }
-
-    func handleViewingThisChat(
-        _ message: BitchatMessage,
-        targetPeerID: PeerID,
-        key: Data?,
-        senderPubkey: String
-    ) {
-        context.markPrivateChatRead(targetPeerID)
-        if let key,
-           let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key) {
-            context.markPrivateChatRead(ephemeralPeerID)
-        }
-        guard !context.sentReadReceipts.contains(message.id) else { return }
-
-        if let key {
-            let receipt = ReadReceipt(
-                originalMessageID: message.id,
-                readerID: context.myPeerID,
-                readerNickname: context.nickname
-            )
-            SecureLogger.debug("Viewing chat; sending READ ack for \(message.id.prefix(8))… via router", category: .session)
-            context.routeReadReceipt(receipt, to: PeerID(hexData: key))
-            context.markReadReceiptSent(message.id)
-        } else if let identity = context.currentNostrIdentity() {
-            context.sendGeohashReadReceipt(message.id, toRecipientHex: senderPubkey, from: identity)
-            context.markReadReceiptSent(message.id)
-            SecureLogger.debug(
-                "Viewing chat; sent READ ack directly to Nostr pub=\(senderPubkey.prefix(8))… for mid=\(message.id.prefix(8))…",
-                category: .session
-            )
-        }
-    }
-
-    func markAsUnreadIfNeeded(
-        shouldMarkAsUnread: Bool,
-        targetPeerID: PeerID,
-        key: Data?,
-        isRecentMessage: Bool,
-        senderNickname: String,
-        messageContent: String
-    ) {
-        guard shouldMarkAsUnread else { return }
-
-        context.markPrivateChatUnread(targetPeerID)
-        if let key,
-           let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key),
-           ephemeralPeerID != targetPeerID {
-            context.markPrivateChatUnread(ephemeralPeerID)
-        }
-        if isRecentMessage {
-            context.notifyPrivateMessage(from: senderNickname, message: messageContent, peerID: targetPeerID)
-        }
     }
 
     /// Applies an inbound `[FAVORITED]`/`[UNFAVORITED]` marker from either
@@ -924,7 +867,6 @@ final class ChatPrivateConversationCoordinator {
             }
 
             if didMigrate {
-                context.notifyUIChanged()
             }
         }
     }

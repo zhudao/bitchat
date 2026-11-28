@@ -21,7 +21,6 @@ struct ContentRootModalPresentationState {
     var isLocationChannelsSheetPresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
-    var isVerificationSheetPresented = false
     var isVoiceAlertPresented = false
     var isScreenshotPrivacyAlertPresented = false
     var isMediaPickerPresented = false
@@ -33,7 +32,6 @@ struct ContentRootModalPresentationState {
             || isLocationChannelsSheetPresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
-            || isVerificationSheetPresented
             || isVoiceAlertPresented
             || isScreenshotPrivacyAlertPresented
             || isMediaPickerPresented
@@ -46,7 +44,6 @@ extension ContentRootModalPresentationState {
         appChromeModel: AppChromeModel,
         isPeopleSheetPresented: Bool = false,
         isImagePreviewPresented: Bool = false,
-        isVerificationSheetPresented: Bool = false,
         isVoiceAlertPresented: Bool = false,
         isMediaPickerPresented: Bool = false
     ) {
@@ -60,12 +57,89 @@ extension ContentRootModalPresentationState {
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
-            isVerificationSheetPresented: isVerificationSheetPresented,
             isVoiceAlertPresented: isVoiceAlertPresented,
             isScreenshotPrivacyAlertPresented:
                 appChromeModel.showScreenshotPrivacyWarning,
             isMediaPickerPresented: isMediaPickerPresented
         )
+    }
+}
+
+enum MediaPickerMode: Equatable {
+    case photoLibrary
+    #if os(iOS)
+    case camera
+    #endif
+}
+
+extension View {
+    func mediaPickerPresentation(
+        mode: Binding<MediaPickerMode?>,
+        isActive: Bool,
+        conversationUIModel: ConversationUIModel?
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { mode.wrappedValue != nil && isActive },
+            set: { newValue in
+                if !newValue {
+                    mode.wrappedValue = nil
+                }
+            }
+        )
+        #if os(iOS)
+        let requestedSourceType: UIImagePickerController.SourceType =
+            mode.wrappedValue == .camera ? .camera : .photoLibrary
+        let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
+        return fullScreenCover(isPresented: isPresented) {
+            ImagePickerView(sourceType: sourceType) { image in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(image)
+            }
+            .ignoresSafeArea()
+        }
+        #else
+        return sheet(isPresented: isPresented) {
+            MacImagePickerView { url in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(from: url)
+            }
+        }
+        #endif
+    }
+
+    func voiceAndBluetoothAlerts(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        appChromeModel: AppChromeModel,
+        isVoiceAlertPresented: Binding<Bool>,
+        isBluetoothAlertPresented: Binding<Bool>
+    ) -> some View {
+        self
+            .alert(
+                Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")),
+                isPresented: isVoiceAlertPresented,
+                actions: {
+                    Button(String(localized: "common.ok"), role: .cancel) {}
+                    if voiceRecordingVM.state == .permissionDenied {
+                        Button(String(localized: "location_channels.action.open_settings")) {
+                            SystemSettings.microphone.open()
+                        }
+                    }
+                },
+                message: {
+                    Text(voiceRecordingVM.state.alertMessage)
+                }
+            )
+            .alert(String(localized: "content.alert.bluetooth_required.title"), isPresented: isBluetoothAlertPresented) {
+                Button(String(localized: "content.alert.bluetooth_required.settings")) {
+                    // Powered-off needs the radio controls, not the privacy pane.
+                    (appChromeModel.bluetoothState == .poweredOff
+                        ? SystemSettings.bluetoothPower
+                        : SystemSettings.bluetooth).open()
+                }
+                Button(String(localized: "common.ok"), role: .cancel) {}
+            } message: {
+                Text(appChromeModel.bluetoothAlertMessage)
+            }
     }
 }
 
@@ -103,19 +177,15 @@ struct ContentView: View {
     @FocusState private var isNicknameFieldFocused: Bool
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
-    @State private var showVerifySheet = false
     @State private var imagePreviewURL: URL?
-    #if os(iOS)
-    @State private var showImagePicker = false
-    @State private var imagePickerSourceType: UIImagePickerController.SourceType = .camera
-    #else
-    @State private var showMacImagePicker = false
-    #endif
+    @State private var mediaPickerMode: MediaPickerMode?
     @ScaledMetric(relativeTo: .body) private var headerHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .subheadline) private var headerPeerIconSize: CGFloat = 11
     @ScaledMetric(relativeTo: .subheadline) private var headerPeerCountFontSize: CGFloat = 12
     @State private var windowCountPublic: Int = TransportConfig.uiWindowInitialCountPublic
     @State private var windowCountPrivate: [PeerID: Int] = [:]
+    @State private var topChromeHeight: CGFloat = 0
+    @State private var bottomChromeHeight: CGFloat = 0
 
     @ThemedPalette private var palette
 
@@ -140,19 +210,12 @@ struct ContentView: View {
     private func rootModalPresentationState(
         includingVoiceAlert: Bool
     ) -> ContentRootModalPresentationState {
-        #if os(iOS)
-        let isMediaPickerPresented = showImagePicker
-        #else
-        let isMediaPickerPresented = showMacImagePicker
-        #endif
-
-        return ContentRootModalPresentationState(
+        ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
             isImagePreviewPresented: imagePreviewURL != nil,
-            isVerificationSheetPresented: showVerifySheet,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
-            isMediaPickerPresented: isMediaPickerPresented
+            isMediaPickerPresented: mediaPickerMode != nil
         )
     }
 
@@ -312,7 +375,6 @@ struct ContentView: View {
             )
         ) {
             if let models = appEnvironmentModels {
-                #if os(iOS)
                 ContentPeopleSheetView(
                     showSidebar: $showSidebar,
                     draftModel: models.composerDraftModel,
@@ -325,30 +387,12 @@ struct ContentView: View {
                     voiceRecordingVM: voiceRecordingVM,
                     headerHeight: headerHeight,
                     onSendMessage: sendMessage,
-                    showImagePicker: $showImagePicker,
-                    imagePickerSourceType: $imagePickerSourceType
+                    mediaPickerMode: $mediaPickerMode
                 )
                 // Sheets + NavigationStack can drop inherited EnvironmentObjects on
                 // some iOS versions (#1558). Re-inject every model the sheet tree
                 // reads so ContentPeopleListView / PrivateMessageListView never crash.
                 .installAppEnvironment(models)
-                #else
-                ContentPeopleSheetView(
-                    showSidebar: $showSidebar,
-                    draftModel: models.composerDraftModel,
-                    selectedMessageSender: $selectedMessageSender,
-                    selectedMessageSenderID: $selectedMessageSenderID,
-                    imagePreviewURL: $imagePreviewURL,
-                    windowCountPrivate: $windowCountPrivate,
-                    isAtBottomPrivate: $isAtBottomPrivate,
-                    isTextFieldFocused: $isTextFieldFocused,
-                    voiceRecordingVM: voiceRecordingVM,
-                    headerHeight: headerHeight,
-                    onSendMessage: sendMessage,
-                    showMacImagePicker: $showMacImagePicker
-                )
-                .installAppEnvironment(models)
-                #endif
             }
         }
         .sheet(isPresented: $appChromeModel.isAppInfoPresented) {
@@ -368,37 +412,11 @@ struct ContentView: View {
                     .environmentObject(verificationModel)
             }
         }
-        #if os(iOS)
-        .fullScreenCover(isPresented: Binding(
-            get: { showImagePicker && !showSidebar && selectedPrivatePeerID == nil },
-            set: { newValue in
-                if !newValue {
-                    showImagePicker = false
-                }
-            }
-        )) {
-            ImagePickerView(sourceType: imagePickerSourceType) { image in
-                showImagePicker = false
-                appEnvironmentModels?.conversationUIModel.processSelectedImage(image)
-            }
-            .ignoresSafeArea()
-        }
-        #endif
-        #if os(macOS)
-        .sheet(isPresented: Binding(
-            get: { showMacImagePicker && !showSidebar && selectedPrivatePeerID == nil },
-            set: { newValue in
-                if !newValue {
-                    showMacImagePicker = false
-                }
-            }
-        )) {
-            MacImagePickerView { url in
-                showMacImagePicker = false
-                appEnvironmentModels?.conversationUIModel.processSelectedImage(from: url)
-            }
-        }
-        #endif
+        .mediaPickerPresentation(
+            mode: $mediaPickerMode,
+            isActive: !showSidebar && selectedPrivatePeerID == nil,
+            conversationUIModel: appEnvironmentModels?.conversationUIModel
+        )
         .sheet(isPresented: Binding(
             get: { imagePreviewURL != nil },
             set: { presenting in
@@ -411,27 +429,12 @@ struct ContentView: View {
                 ImagePreviewView(url: url)
             }
         }
-        .alert(Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")), isPresented: rootVoiceAlertBinding, actions: {
-            Button("common.ok", role: .cancel) {}
-            if voiceRecordingVM.state == .permissionDenied {
-                Button("location_channels.action.open_settings") {
-                    SystemSettings.microphone.open()
-                }
-            }
-        }, message: {
-            Text(voiceRecordingVM.state.alertMessage)
-        })
-        .alert("content.alert.bluetooth_required.title", isPresented: rootBluetoothAlertBinding) {
-            Button("content.alert.bluetooth_required.settings") {
-                // Powered-off needs the radio controls, not the privacy pane.
-                (appChromeModel.bluetoothState == .poweredOff
-                    ? SystemSettings.bluetoothPower
-                    : SystemSettings.bluetooth).open()
-            }
-            Button("common.ok", role: .cancel) {}
-        } message: {
-            Text(appChromeModel.bluetoothAlertMessage)
-        }
+        .voiceAndBluetoothAlerts(
+            voiceRecordingVM: voiceRecordingVM,
+            appChromeModel: appChromeModel,
+            isVoiceAlertPresented: rootVoiceAlertBinding,
+            isBluetoothAlertPresented: rootBluetoothAlertBinding
+        )
         .alert(
             String(localized: "share_import.review.title", comment: "Title for reviewing content received from the share extension"),
             isPresented: Binding(
@@ -440,10 +443,10 @@ struct ContentView: View {
             ),
             presenting: sharedContentImportModel.offer
         ) { _ in
-            Button("common.cancel", role: .cancel) {
+            Button(String(localized: "common.cancel"), role: .cancel) {
                 sharedContentImportModel.cancel(destination: sharedContentDestination)
             }
-            Button("share_import.review.use_in_composer") {
+            Button(String(localized: "share_import.review.use_in_composer")) {
                 guard let importedText = sharedContentImportModel.confirm(
                     destination: sharedContentDestination
                 ) else { return }
@@ -466,21 +469,48 @@ struct ContentView: View {
         }
     }
 
-    /// Matrix: classic opaque bars with dividers. Glass: full-bleed message
-    /// list scrolling underneath floating chrome panels (safe-area insets),
-    /// so the translucency gains usable space instead of losing it.
+    /// Matrix: classic opaque bars with dividers. Glass on iOS 17+/macOS 14+:
+    /// full-bleed message list scrolling underneath floating chrome overlays
+    /// with explicit scroll content margins, avoiding SwiftUI `.safeAreaInset`
+    /// double top-insetting on iOS while preserving full-bleed translucency.
+    /// Older OS versions without `.contentMargins` keep single-level
+    /// `.safeAreaInset` so programmatic `scrollTo` targets still clear the bar.
     @ViewBuilder
     private var mainContent: some View {
         if usesGlassLayout {
-            publicMessageList
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    headerView
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if selectedPrivatePeerID == nil {
-                        composerView
+            if #available(iOS 17.0, macOS 14.0, *) {
+                publicMessageList
+                    .overlay(alignment: .top) {
+                        headerView
+                            .background(ChromeHeightReader(edge: .top))
                     }
-                }
+                    .overlay(alignment: .bottom) {
+                        if selectedPrivatePeerID == nil {
+                            composerView
+                                .background(ChromeHeightReader(edge: .bottom))
+                        }
+                    }
+                    .onPreferenceChange(TopChromeHeightKey.self) { height in
+                        if abs(topChromeHeight - height) > 0.5 {
+                            topChromeHeight = height
+                        }
+                    }
+                    .onPreferenceChange(BottomChromeHeightKey.self) { height in
+                        if abs(bottomChromeHeight - height) > 0.5 {
+                            bottomChromeHeight = height
+                        }
+                    }
+            } else {
+                publicMessageList
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        headerView
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if selectedPrivatePeerID == nil {
+                            composerView
+                        }
+                    }
+            }
         } else {
             VStack(spacing: 0) {
                 headerView
@@ -504,7 +534,6 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ContentHeaderView(
                 showSidebar: $showSidebar,
-                showVerifySheet: $showVerifySheet,
                 isNicknameFieldFocused: $isNicknameFieldFocused,
                 headerHeight: headerHeight,
                 headerPeerIconSize: headerPeerIconSize,
@@ -514,7 +543,7 @@ struct ContentView: View {
             // Failed-wipe outranks connectivity: "your data may still be
             // here" matters more than "the radio is off".
             if appChromeModel.panicWipeBlocked {
-                PanicWipeBlockedBanner()
+                ConnectivityStatusBanner(issue: .panicWipeBlocked)
             }
 
             if let issue = ConnectivityIssue.resolve(
@@ -523,6 +552,8 @@ struct ContentView: View {
             ) {
                 ConnectivityStatusBanner(issue: issue)
             }
+
+            NearbyNotesStripView()
         }
         // Hosted here rather than on the logo Text so the pending dialog
         // survives whatever happens to the header chrome.
@@ -540,8 +571,26 @@ struct ContentView: View {
                     String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "wipe everything", comment: "Destructive confirmation button that performs the panic wipe")
                 )
             }
-            Button("common.cancel", role: .cancel) {}
+            Button(String(localized: "common.cancel"), role: .cancel) {}
         }
+    }
+
+    private var usesOverlayChrome: Bool {
+        guard usesGlassLayout else { return false }
+        if #available(iOS 17.0, macOS 14.0, *) {
+            return true
+        }
+        return false
+    }
+
+    private var glassTopContentInset: CGFloat {
+        guard usesOverlayChrome else { return 0 }
+        return topChromeHeight > 0 ? topChromeHeight : headerHeight + 4
+    }
+
+    private var glassBottomContentInset: CGFloat {
+        guard usesOverlayChrome, selectedPrivatePeerID == nil else { return 0 }
+        return bottomChromeHeight > 0 ? bottomChromeHeight : 58
     }
 
     private var publicMessageList: some View {
@@ -552,31 +601,22 @@ struct ContentView: View {
             imagePreviewURL: $imagePreviewURL,
             windowCountPublic: $windowCountPublic,
             showSidebar: $showSidebar,
-            isTextFieldFocused: $isTextFieldFocused
+            isTextFieldFocused: $isTextFieldFocused,
+            topContentInset: glassTopContentInset,
+            bottomContentInset: glassBottomContentInset
         )
     }
 
     @ViewBuilder
     private var composerView: some View {
         if let draftModel = appEnvironmentModels?.composerDraftModel {
-            #if os(iOS)
             ContentComposerView(
                 draftModel: draftModel,
                 isTextFieldFocused: $isTextFieldFocused,
                 voiceRecordingVM: voiceRecordingVM,
                 onSendMessage: sendMessage,
-                showImagePicker: $showImagePicker,
-                imagePickerSourceType: $imagePickerSourceType
+                mediaPickerMode: $mediaPickerMode
             )
-            #else
-            ContentComposerView(
-                draftModel: draftModel,
-                isTextFieldFocused: $isTextFieldFocused,
-                voiceRecordingVM: voiceRecordingVM,
-                onSendMessage: sendMessage,
-                showMacImagePicker: $showMacImagePicker
-            )
-            #endif
         }
     }
 
@@ -586,6 +626,35 @@ struct ContentView: View {
 
         DispatchQueue.main.async {
             uiModel?.sendMessage(trimmed)
+        }
+    }
+}
+
+private struct TopChromeHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct BottomChromeHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct ChromeHeightReader: View {
+    let edge: VerticalEdge
+
+    var body: some View {
+        GeometryReader { proxy in
+            switch edge {
+            case .top:
+                Color.clear.preference(key: TopChromeHeightKey.self, value: proxy.size.height)
+            case .bottom:
+                Color.clear.preference(key: BottomChromeHeightKey.self, value: proxy.size.height)
+            }
         }
     }
 }

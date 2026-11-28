@@ -47,6 +47,16 @@ final class ChatMessageFormatter {
         self.viewModel = viewModel
     }
 
+    /// Panic-wipe hook: clears cached pre-wipe geohash identity and peer-ID
+    /// color palettes from memory.
+    func resetForPanic() {
+        cachedOwnGeoChatPeerID = nil
+        nostrPaletteKey = nil
+        meshPaletteKey = nil
+        meshPalette.reset()
+        nostrPalette.reset()
+    }
+
     func formatMessageAsText(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme = .matrix) -> AttributedString {
         let design = theme.bodyFontDesign
         let isSelf = isSelfMessage(message)
@@ -271,31 +281,13 @@ final class ChatMessageFormatter {
                         } else if type == "hashtag" {
                             let token = String(matchText.dropFirst()).lowercased()
                             let isGeohash = (2...12).contains(token.count) && token.allSatisfy { Self.allowedGeohashChars.contains($0) }
-                            let attachedToMentionToken: Bool = {
-                                if swiftRange.lowerBound > content.startIndex {
-                                    var index = content.index(before: swiftRange.lowerBound)
-                                    while true {
-                                        let character = content[index]
-                                        if character.isWhitespace || character.isNewline { break }
-                                        if character == "@" { return true }
-                                        if index == content.startIndex { break }
-                                        index = content.index(before: index)
-                                    }
-                                }
-                                return false
-                            }()
-                            let standalone: Bool = {
-                                if swiftRange.lowerBound == content.startIndex { return true }
-                                let previous = content.index(before: swiftRange.lowerBound)
-                                return content[previous].isWhitespace || content[previous].isNewline
-                            }()
 
                             var tagStyle = AttributeContainer()
                             tagStyle.font = isSelf
                                 ? .bitchatSystem(size: 14, weight: .bold, design: design)
                                 : .bitchatSystem(size: 14, design: design)
                             tagStyle.foregroundColor = baseColor
-                            if isGeohash && !attachedToMentionToken && standalone,
+                            if isGeohash,
                                let url = URL(string: "bitchat://geohash/\(token)") {
                                 tagStyle.link = url
                                 tagStyle.underlineStyle = .single
@@ -441,14 +433,6 @@ final class ChatMessageFormatter {
         if message.sender == viewModel.nickname { return true }
         if message.sender.hasPrefix(viewModel.nickname + "#") { return true }
         return false
-    }
-
-    func senderColor(for message: BitchatMessage, isDark: Bool) -> Color {
-        peerColor(for: message, isDark: isDark)
-    }
-
-    func peerURL(for peerID: PeerID) -> URL? {
-        URL(string: "bitchat://user/\(peerID.toPercentEncoded())")
     }
 
     func colorForNostrPubkey(_ pubkeyHexLowercased: String, isDark: Bool) -> Color {
