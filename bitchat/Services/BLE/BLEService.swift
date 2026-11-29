@@ -782,6 +782,9 @@ final class BLEService: NSObject {
             pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            // Bundles deferred before the wipe name pre-panic peers. A later
+            // Noise authentication must not ingest them into the fresh store.
+            pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             // Proofs and revalidation epochs die with the identity; the
@@ -1411,7 +1414,12 @@ final class BLEService: NSObject {
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)
-        if !expiration.deferredOutbound {
+        // The drain encrypts under the current session and never re-queues.
+        // With the handshake still in flight past this deadline, every
+        // encryption would fail and each parked ack, receipt or payload would
+        // be dropped; leave them for the handshake-completion drain instead.
+        if !expiration.deferredOutbound,
+           noiseService.hasEstablishedSession(with: peerID) {
             sendPendingNoisePayloadsAfterHandshake(for: peerID)
         }
         completePrivateMediaPolicyResolution(expiration.completions, with: policy)
@@ -1810,7 +1818,7 @@ final class BLEService: NSObject {
                 }
                 let queued = onEngine {
                     self.privateMediaTransferAdmissions.withActive(transferId) {
-                        self.pendingNoiseSessionQueues.appendTypedPayload(
+                        self.enqueuePendingTypedPayload(
                             typedPayload,
                             transferId: transferId,
                             for: targetID
@@ -2848,13 +2856,24 @@ final class BLEService: NSObject {
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         SecureLogger.debug("🔔 sendFavoriteNotification peer=\(peerID.id.prefix(8))… isFavorite=\(isFavorite)", category: .session)
         
-        // Include Nostr public key in the notification
+        // Include a cryptographically bound Nostr identity bundle on [FAVORITED]
+        // so the mesh peer can verify our npub belongs to our Noise static key
+        // (backwards-compatible with 1.x parsers reading parts[1]).
         var content = isFavorite ? "[FAVORITED]" : "[UNFAVORITED]"
         var includesNostrIdentity = false
         
-        // Add our Nostr public key if available
         if let myNostrIdentity = try? idBridge.getCurrentNostrIdentity() {
-            content += ":" + myNostrIdentity.npub
+            if isFavorite,
+               let signedInvite = FriendInvite.makeSigned(
+                   nickname: myNickname,
+                   noisePublicKey: noiseStaticPublicKeyData(),
+                   signingPublicKey: noiseSigningPublicKeyData(),
+                   nostrIdentity: myNostrIdentity
+               ) {
+                content = signedInvite.favoriteAcceptancePayload()
+            } else {
+                content += ":" + myNostrIdentity.npub
+            }
             includesNostrIdentity = true
             SecureLogger.debug("📝 Favorite notification includes Nostr npub=\(myNostrIdentity.npub.prefix(16))…", category: .session)
         }
@@ -3011,6 +3030,12 @@ final class BLEService: NSObject {
     /// over the Noise session.
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID) {
         sendNoisePayload(NoisePayload(type: .groupKeyUpdate, data: statePayload).encode(), to: peerID)
+    }
+
+    /// Sends a signed Nostr route binding payload over the Noise session once
+    /// mutual 1:1 DM consent exists, enabling seamless Nostr fallback.
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .nostrRouteExchange, data: payload).encode(), to: peerID)
     }
 
     /// Broadcasts a sealed group message (MessageType 0x25) like a public
@@ -4402,8 +4427,10 @@ extension BLEService {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments and directed packets are excluded.
+            // Fragments, live voice frames (not gossip-synced), and directed
+            // packets are excluded.
             if packet.type != MessageType.fragment.rawValue,
+               packet.type != MessageType.voiceFrame.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
@@ -5499,7 +5526,7 @@ extension BLEService {
                     // exact payload back until authenticated 0x21 state
                     // arrives; that handler calls this drain again.
                     onEngine {
-                        pendingNoiseSessionQueues.appendTypedPayload(
+                        enqueuePendingTypedPayload(
                             pending.payload,
                             transferId: pending.transferId,
                             for: peerID

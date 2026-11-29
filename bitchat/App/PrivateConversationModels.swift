@@ -96,6 +96,7 @@ enum PrivateConversationAvailability: Equatable {
     case bluetoothConnected
     case meshReachable
     case nostrAvailable
+    case nostrQueued
     case offline
 }
 
@@ -104,12 +105,11 @@ struct PrivateConversationHeaderState: Equatable {
     let headerPeerID: PeerID
     let displayName: String
     let availability: PrivateConversationAvailability
-    let isFavorite: Bool
     let encryptionStatus: EncryptionStatus?
-
-    var supportsFavoriteToggle: Bool {
-        !conversationPeerID.isGeoDM && !conversationPeerID.isGroup
-    }
+    var groupMeshReachableCount: Int = 0
+    var groupNostrReachableCount: Int = 0
+    var groupNostrQueuedCount: Int = 0
+    var groupOtherMemberCount: Int = 0
 
     /// Group chats have no single peer identity behind the header: no
     /// fingerprint screen, no per-peer encryption badge.
@@ -164,18 +164,114 @@ final class PrivateConversationModel: ObservableObject {
         refreshSelectedConversation()
     }
 
-    func toggleFavorite(peerID: PeerID) {
-        chatViewModel.toggleFavorite(peerID: peerID)
-        refreshSelectedConversation()
-    }
-
-    func toggleFavoriteForSelectedConversation() {
-        guard let headerPeerID = selectedHeaderState?.headerPeerID else { return }
-        toggleFavorite(peerID: headerPeerID)
-    }
-
     func markMessagesAsRead(from peerID: PeerID) {
         chatViewModel.markPrivateMessagesAsRead(from: peerID)
+    }
+
+    func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
+        chatViewModel.disappearingTimer(for: peerID)
+    }
+
+    func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        chatViewModel.setDisappearingTimer(timer, for: peerID)
+        objectWillChange.send()
+    }
+
+    // MARK: - Group Management
+
+    func group(for peerID: PeerID) -> BitchatGroup? {
+        chatViewModel.groupStore.group(for: peerID)
+    }
+
+    var myNoiseFingerprint: String {
+        chatViewModel.myNoiseFingerprint()
+    }
+
+    func inviteMember(peerID: PeerID, into groupPeerID: PeerID) -> CommandResult {
+        let result = chatViewModel.groupCoordinator.inviteMember(peerID: peerID, into: groupPeerID)
+        refreshSelectedConversation()
+        return result
+    }
+
+    func removeMember(fingerprint: String, from groupPeerID: PeerID) -> CommandResult {
+        let result = chatViewModel.groupCoordinator.removeMember(fingerprint: fingerprint, from: groupPeerID)
+        refreshSelectedConversation()
+        return result
+    }
+
+    func leaveGroup(peerID: PeerID) -> CommandResult {
+        let result = chatViewModel.groupCoordinator.leaveGroup(peerID: peerID)
+        refreshSelectedConversation()
+        return result
+    }
+
+    // MARK: - Contact Detail Helpers
+
+    func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
+        guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return [] }
+        return chatViewModel.groupStore.groups.filter { group in
+            group.members.contains(where: { $0.fingerprint == fingerprint })
+        }
+    }
+
+    func isMuted(for peerID: PeerID) -> Bool {
+        chatViewModel.isConversationMuted(for: peerID)
+    }
+
+    func toggleMute(for peerID: PeerID) {
+        let key = autoListenPolicyKey(for: peerID)
+        InboxMutedChats.toggle(key)
+        objectWillChange.send()
+    }
+
+    func autoListenPolicyKey(for peerID: PeerID) -> String {
+        if peerID.isGroup {
+            return peerID.id
+        }
+        return chatViewModel.getFingerprint(for: peerID) ?? peerID.id
+    }
+
+    func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
+        PTTPreferences.shared.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+    }
+
+    func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
+        PTTPreferences.shared.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
+        objectWillChange.send()
+    }
+
+    func isBlocked(peerID: PeerID) -> Bool {
+        if peerID.isGeoDM || peerID.isGeoChat,
+           let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
+            return chatViewModel.isGeohashUserBlocked(pubkeyHexLowercased: hex)
+        }
+        return chatViewModel.isPeerBlocked(peerID)
+    }
+
+    func toggleBlock(for peerID: PeerID, displayName: String) {
+        if isBlocked(peerID: peerID) {
+            if peerID.isGeoDM || peerID.isGeoChat,
+               let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
+                chatViewModel.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+            } else {
+                chatViewModel.unblockMeshPeer(peerID: peerID, displayName: displayName)
+            }
+        } else {
+            if peerID.isGeoDM || peerID.isGeoChat,
+               let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
+                chatViewModel.blockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+            } else {
+                chatViewModel.blockMeshPeer(peerID: peerID, displayName: displayName)
+            }
+        }
+        refreshSelectedConversation()
+        objectWillChange.send()
+    }
+
+    func clearHistory(for peerID: PeerID) {
+        conversations.clear(.directPeer(peerID))
+        chatViewModel.flushPersistedPrivateHistorySynchronously()
+        objectWillChange.send()
     }
 
     private func bind() {
@@ -214,6 +310,13 @@ final class PrivateConversationModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        chatViewModel.nostrPeerRouteStore.$routes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -222,6 +325,22 @@ final class PrivateConversationModel: ObservableObject {
             .store(in: &cancellables)
 
         locationChannelsModel.$selectedChannel
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
+        NostrRelayManager.shared.$isDMRelayConnected
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshSelectedConversation()
@@ -248,18 +367,47 @@ final class PrivateConversationModel: ObservableObject {
         // the local mesh, and the per-peer encryption badge does not apply.
         if conversationPeerID.isGroup {
             let displayName: String
+            var meshCount = 0
+            var nostrCount = 0
+            var nostrQueuedCount = 0
+            var otherCount = 0
+            let nostrRelaysUp = chatViewModel.isNostrDMRelayConnected()
             if let group = chatViewModel.groupStore.group(for: conversationPeerID) {
                 displayName = "#\(group.name) (\(group.members.count))"
+                let myFP = chatViewModel.myNoiseFingerprint()
+                for member in group.members where member.fingerprint != myFP {
+                    otherCount += 1
+                    let onMesh = chatViewModel.connectedPeerID(forFingerprint: member.fingerprint) != nil
+                    let hasNostrRoute = chatViewModel.resolvedNostrPubkeyHex(for: member) != nil
+                    if onMesh {
+                        meshCount += 1
+                    } else if hasNostrRoute {
+                        if nostrRelaysUp {
+                            nostrCount += 1
+                        } else {
+                            nostrQueuedCount += 1
+                        }
+                    }
+                }
             } else {
                 displayName = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
             }
+            let groupAvailability: PrivateConversationAvailability = {
+                if meshCount > 0 { return .bluetoothConnected }
+                if nostrCount > 0 { return .nostrAvailable }
+                if nostrQueuedCount > 0 { return .nostrQueued }
+                return .offline
+            }()
             return PrivateConversationHeaderState(
                 conversationPeerID: conversationPeerID,
                 headerPeerID: conversationPeerID,
                 displayName: displayName,
-                availability: .meshReachable,
-                isFavorite: false,
-                encryptionStatus: nil
+                availability: groupAvailability,
+                encryptionStatus: nil,
+                groupMeshReachableCount: meshCount,
+                groupNostrReachableCount: nostrCount,
+                groupNostrQueuedCount: nostrQueuedCount,
+                groupOtherMemberCount: otherCount
             )
         }
 
@@ -267,11 +415,10 @@ final class PrivateConversationModel: ObservableObject {
         let peer = chatViewModel.getPeer(byID: headerPeerID)
         let displayName = resolveDisplayName(for: conversationPeerID, headerPeerID: headerPeerID, peer: peer)
         // Geo DMs are always routed through BitChat private envelopes over
-        // Nostr; their nostr_ keys never resolve to a reachable mesh peer, so
-        // resolveAvailability would report .offline. Report .nostrAvailable
-        // so the header shows the globe instead of a misleading "offline" tag.
-        let availability = conversationPeerID.isGeoDM
-            ? .nostrAvailable
+        // Nostr; reflect live relay state honestly so offline GeoDMs read as
+        // queued rather than live.
+        let availability: PrivateConversationAvailability = conversationPeerID.isGeoDM
+            ? (chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued)
             : resolveAvailability(for: headerPeerID, peer: peer)
         let encryptionStatus: EncryptionStatus? = conversationPeerID.isGeoDM
             ? nil
@@ -282,7 +429,6 @@ final class PrivateConversationModel: ObservableObject {
             headerPeerID: headerPeerID,
             displayName: displayName,
             availability: availability,
-            isFavorite: chatViewModel.isFavorite(peerID: headerPeerID),
             encryptionStatus: encryptionStatus
         )
     }
@@ -316,9 +462,10 @@ final class PrivateConversationModel: ObservableObject {
         if let nickname = chatViewModel.meshService.peerNickname(peerID: headerPeerID) {
             return nickname
         }
-        if let favorite = FavoritesPersistenceService.shared.getFavoriteStatus(
-            for: Data(hexString: headerPeerID.id) ?? Data()
-        ), !favorite.peerNickname.isEmpty {
+        let favoriteStatus = headerPeerID.noiseKey.flatMap {
+            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
+        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
+        if let favorite = favoriteStatus, !favorite.peerNickname.isEmpty {
             return favorite.peerNickname
         }
         if headerPeerID.id.count == 16 {
@@ -340,6 +487,7 @@ final class PrivateConversationModel: ObservableObject {
     }
 
     private func resolveAvailability(for headerPeerID: PeerID, peer: BitchatPeer?) -> PrivateConversationAvailability {
+        let nostrRelaysUp = chatViewModel.isNostrDMRelayConnected()
         if let connectionState = peer?.connectionState {
             switch connectionState {
             case .bluetoothConnected:
@@ -347,25 +495,24 @@ final class PrivateConversationModel: ObservableObject {
             case .meshReachable:
                 return .meshReachable
             case .nostrAvailable:
-                return .nostrAvailable
+                return nostrRelaysUp ? .nostrAvailable : .nostrQueued
             case .offline:
-                return .offline
+                break
             }
         }
 
+        if chatViewModel.meshService.isPeerConnected(headerPeerID) || chatViewModel.connectedPeers.contains(headerPeerID) {
+            return .bluetoothConnected
+        }
         if chatViewModel.meshService.isPeerReachable(headerPeerID) {
             return .meshReachable
         }
-        if let noiseKey = Data(hexString: headerPeerID.id),
-           let favoriteStatus = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey),
-           favoriteStatus.isMutual,
-           // No stored recipient key means no Nostr delivery — and the
-           // "end-to-end encrypted" caption keys off .nostrAvailable.
-           favoriteStatus.peerNostrPublicKey != nil {
-            return .nostrAvailable
-        }
-        if chatViewModel.meshService.isPeerConnected(headerPeerID) || chatViewModel.connectedPeers.contains(headerPeerID) {
-            return .bluetoothConnected
+        let favoriteStatus = headerPeerID.noiseKey.flatMap {
+            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
+        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
+        let hasFavoriteNostr = (favoriteStatus?.isMutual == true && favoriteStatus?.hasValidNostrPublicKey == true)
+        if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
+            return nostrRelaysUp ? .nostrAvailable : .nostrQueued
         }
 
         return .offline

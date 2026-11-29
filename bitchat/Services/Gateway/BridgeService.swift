@@ -153,6 +153,10 @@ final class BridgeService: ObservableObject {
     var openSubscription: (@MainActor ([String]) -> Void)?
     /// Closes the rendezvous subscription.
     var closeSubscription: (@MainActor () -> Void)?
+    /// Whether the rendezvous subscription is currently registered on the
+    /// relay manager. When `false` after an offline → online transition,
+    /// `ensureSubscriptionOpen()` re-opens it.
+    var isSubscriptionRegistered: (@MainActor () -> Bool)?
     /// Whether any Nostr relay connection is currently working.
     var relaysConnected: (@MainActor () -> Bool)?
     /// The local neighborhood cell from CoreLocation, if permitted.
@@ -230,21 +234,30 @@ final class BridgeService: ObservableObject {
     private let defaults: UserDefaults
     private let now: () -> Date
     private let verifyEventSignature: (NostrEvent) -> Bool
+    private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
     }
 
+    private static func effectiveEnabled(in defaults: UserDefaults) -> Bool {
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return false
+        }
+        return defaults.bool(forKey: enabledKey)
+    }
+
     init(
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
-        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() }
+        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
+        notificationCenter: NotificationCenter = .default
     ) {
         self.defaults = defaults
         self.now = now
         self.verifyEventSignature = verifyEventSignature
-        self.isEnabled = defaults.bool(forKey: Self.enabledKey)
+        self.isEnabled = Self.effectiveEnabled(in: defaults)
         self.relayEngine = CarrierRelayEngine(
             config: .init(
                 maxQueuedUplinks: Limits.maxQueuedUplinks,
@@ -260,14 +273,40 @@ final class BridgeService: ObservableObject {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.privacyModeCancellable = notificationCenter
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncWithPrivacyMode()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.syncWithPrivacyMode()
+                    }
+                }
+            }
     }
 
     // MARK: - Toggle & lifecycle
 
     func setEnabled(_ enabled: Bool) {
+        // Stealth Mode disables Mesh Bridge so the device does not advertise
+        // rendezvous geohash cells or carry internet traffic for nearby peers.
+        if enabled && PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return
+        }
+        defaults.set(enabled, forKey: Self.enabledKey)
+        applyEnabledState(enabled)
+    }
+
+    private func syncWithPrivacyMode() {
+        applyEnabledState(Self.effectiveEnabled(in: defaults))
+    }
+
+    private func applyEnabledState(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
-        defaults.set(enabled, forKey: Self.enabledKey)
         if !enabled {
             relayEngine.clearQueuesOnDisable()
             inboundEventTimes.removeAll()
@@ -347,6 +386,18 @@ final class BridgeService: ObservableObject {
         SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .session)
         publishPresence()
         armPresenceTimerIfNeeded()
+    }
+
+    /// Re-opens the rendezvous subscription when relays come back online after
+    /// an outage during which the original `openSubscription` call was dropped
+    /// by the network activation gate. Idempotent when already registered.
+    func ensureSubscriptionOpen() {
+        guard isEnabled, let cell = activeCell else { return }
+        if isSubscriptionRegistered?() == true { return }
+        let cells = [cell] + Geohash.neighbors(of: cell)
+        subscribedCells = Set(cells)
+        openSubscription?(cells)
+        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .session)
     }
 
     /// The rendezvous cell: our own location when we have it, else the cell
